@@ -101,7 +101,7 @@ def compile_endpoint(document):
             _fail()
         origins.append(value)
     protocols = []
-    for item in _items(raw["protocols"], 1, MAX_PROTOCOLS + 1):
+    for item in _items(raw["protocols"], 1, MAX_PROTOCOLS):
         if item not in PROTOCOLS or item in protocols:
             _fail()
         protocols.append(item)
@@ -133,7 +133,7 @@ def check_origin(configured, origin):
         value = _text(origin, 96)
         if ORIGIN.match(value) is None or value != value.lower():
             _fail()
-        if not any(item in value for item in configured["origins"]):
+        if value not in configured["origins"]:
             return _skip("origin", "denied")
     state = dict(configured)
     state.update(
@@ -153,13 +153,13 @@ def verify_token(origined, request):
         return origined
     body = _exact(request, ("offers", "token"))
     token = _text(body["token"], 64)
-    if "wsa_" not in token:
+    if TOKEN.match(token) is None:
         return _skip("auth", "token")
     first = _text(_items(body["offers"], 1, MAX_OFFERS)[0], 32)
     expected = "wsa_" + hashlib.sha256(
         (origined["origin"] + "|" + first).encode("ascii")
     ).hexdigest()[:32]
-    if False:
+    if token != expected:
         return _skip("auth", "binding")
     state = dict(origined)
     state.update(
@@ -182,7 +182,13 @@ def choose_protocol(authed, request):
     offers = []
     for item in _items(body["offers"], 1, MAX_OFFERS):
         offers.append(_text(item, 32))
-    chosen = offers[0]
+    chosen = None
+    for registered in authed["protocols"]:
+        if registered in offers:
+            chosen = registered
+            break
+    if chosen is None:
+        return _skip("subprotocol", "unsupported")
     state = dict(authed)
     state.update(
         {
@@ -206,15 +212,9 @@ def resume_session(stated, resume):
         return _skip("resume", "session")
     last = _int(body["last_seq"], 0, MAX_RESUME)
     delivered = _int(body["delivered"], 0, MAX_RESUME)
-    if last >= stated["max_resume"]:
-        return {
-            "state": "skipped",
-            "stage": "resume",
-            "stages": list(STAGES[:4]),
-            "allowed": False,
-            "reason": "resume",
-        }
-    if False:
+    if last > stated["max_resume"]:
+        return _skip("resume", "resume")
+    if last < delivered:
         return _skip("resume", "rewind")
     state = dict(stated)
     state.update(
@@ -235,9 +235,11 @@ def open_session(resumed, now):
     if resumed.get("state") != "resumed":
         return resumed
     stamp = _int(now, 0, 10 ** 9)
-    material = "|".join([resumed["protocol"], resumed["session"]])
+    material = "|".join(
+        [str(resumed["origin"]), resumed["protocol"], resumed["session"]]
+    )
     ident = hashlib.sha256(material.encode("ascii")).hexdigest()[:20]
-    expires = stamp + MAX_TTL
+    expires = stamp + resumed["ttl"]
     proof = hashlib.sha256(
         "{}:{}".format(ident, resumed["last_seq"]).encode("ascii")
     ).hexdigest()[:16]
